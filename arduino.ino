@@ -77,11 +77,9 @@ struct MqttConfig {
   String colorTopic;
 };
 
-MqttConfig mqttConfig;
-
 // SAVING (move to a separate branch): needs mqttConfig initialised from the MQTT_* macros.
-// MqttConfig mqttConfig = {MQTT_SERVER_HOST, MQTT_SERVER_PORT, MQTT_USERNAME, MQTT_PASSWORD, MQTT_CLIENT_ID, MQTT_COLOR_TOPIC};
-/*
+MqttConfig mqttConfig = {MQTT_SERVER_HOST, MQTT_SERVER_PORT, MQTT_USERNAME, MQTT_PASSWORD, MQTT_CLIENT_ID, MQTT_COLOR_TOPIC};
+
 void saveMqttConfig(const MqttConfig& config) {
   // Save the MQTT configuration to persistent storage.
   Preferences preferences;
@@ -94,7 +92,7 @@ void saveMqttConfig(const MqttConfig& config) {
   preferences.putString("color_topic", config.colorTopic);
   preferences.end();
 }
-*/
+
 
 void loadMqttConfig(MqttConfig& config) {
   // Load the MQTT configuration from persistent storage.
@@ -249,8 +247,8 @@ void updateLdrState() {
 
 void setup() {
   Serial.begin(115200);
-  // saveMqttConfig(mqttConfig);
-  loadMqttConfig(mqttConfig);
+  saveMqttConfig(mqttConfig);
+  //loadMqttConfig(mqttConfig);
   if (USE_STRIP_POWER_SWITCH) {
     pinMode(SWITCH_PIN, OUTPUT);
     setStripPower(false);
