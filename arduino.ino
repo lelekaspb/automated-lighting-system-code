@@ -10,6 +10,8 @@
 #include <esp_random.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pkcs5.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/gcm.h>
 #include "mqtt_root_ca.h"
 #include <ArduinoJson.h>
 #include <Wire.h>
@@ -155,13 +157,58 @@ void loadAuthConfig() {
   if (!preferences.begin("auth", true)) {
     return;
   }
-  if (preferences.getBytesLength("key") == AUTH_KEY_LEN &&
+  if (preferences.isKey("credentials")) {
+    uint8_t credentials[AUTH_SALT_LEN + AUTH_KEY_LEN];
+    if (preferences.getBytesLength("credentials") == sizeof(credentials) &&
+        preferences.getBytes("credentials", credentials, sizeof(credentials)) == sizeof(credentials)) {
+      memcpy(authSalt, credentials, AUTH_SALT_LEN);
+      memcpy(authKey, credentials + AUTH_SALT_LEN, AUTH_KEY_LEN);
+      authConfigured = true;
+    }
+    memset(credentials, 0, sizeof(credentials));
+  } else if (preferences.getBytesLength("key") == AUTH_KEY_LEN &&
       preferences.getBytesLength("salt") == AUTH_SALT_LEN) {
     preferences.getBytes("key", authKey, AUTH_KEY_LEN);
     preferences.getBytes("salt", authSalt, AUTH_SALT_LEN);
     authConfigured = true;
   }
   preferences.end();
+}
+
+// Store the salt and key in one NVS entry so a power loss cannot mix versions.
+bool saveAuthMaterial(const uint8_t* salt, const uint8_t* key) {
+  uint8_t credentials[AUTH_SALT_LEN + AUTH_KEY_LEN];
+  uint8_t verified[sizeof(credentials)];
+  memcpy(credentials, salt, AUTH_SALT_LEN);
+  memcpy(credentials + AUTH_SALT_LEN, key, AUTH_KEY_LEN);
+
+  Preferences preferences;
+  if (!preferences.begin("auth", false)) {
+    memset(credentials, 0, sizeof(credentials));
+    return false;
+  }
+  bool saved = preferences.putBytes("credentials", credentials, sizeof(credentials)) == sizeof(credentials) &&
+               preferences.getBytes("credentials", verified, sizeof(verified)) == sizeof(verified) &&
+               constantTimeEquals(credentials, verified, sizeof(credentials));
+  if (saved) {
+    bool removedSalt = !preferences.isKey("salt") || preferences.remove("salt");
+    bool removedKey = !preferences.isKey("key") || preferences.remove("key");
+    if (!removedSalt || !removedKey) {
+      Serial.println("Warning: could not remove old access credentials from NVS.");
+    }
+  }
+  preferences.end();
+  memset(credentials, 0, sizeof(credentials));
+  memset(verified, 0, sizeof(verified));
+  if (!saved) {
+    loadAuthConfig();
+    return false;
+  }
+  memcpy(authSalt, salt, AUTH_SALT_LEN);
+  memcpy(authKey, key, AUTH_KEY_LEN);
+  authConfigured = true;
+  lastAcceptedCounter = 0;
+  return true;
 }
 
 // Check the existing access password before accepting setup changes.
@@ -179,25 +226,12 @@ bool saveAuthPassword(const String& password) {
   uint8_t key[AUTH_KEY_LEN];
   esp_fill_random(salt, sizeof(salt));
   if (!deriveAuthKey(password, salt, key)) {
+    memset(key, 0, sizeof(key));
     return false;
   }
-
-  Preferences preferences;
-  if (!preferences.begin("auth", false)) {
-    return false;
-  }
-  bool saved = preferences.putBytes("salt", salt, sizeof(salt)) == sizeof(salt) &&
-               preferences.putBytes("key", key, sizeof(key)) == sizeof(key);
-  preferences.end();
-  if (!saved) {
-    return false;
-  }
-
-  memcpy(authSalt, salt, sizeof(salt));
-  memcpy(authKey, key, sizeof(key));
-  authConfigured = true;
-  lastAcceptedCounter = 0;
-  return true;
+  bool saved = saveAuthMaterial(salt, key);
+  memset(key, 0, sizeof(key));
+  return saved;
 }
 
 // Verifies "<value>;<counter>;<mac>" and, on success, cuts `message` down to
@@ -907,6 +941,7 @@ const char *WIFI_ADD_TOPIC = "esp32/wifi/add";
 const char *WIFI_FORGET_TOPIC = "esp32/wifi/forget";
 const char *WIFI_SAVED_TOPIC = "esp32/wifi/saved";
 const char *LDR_THRESHOLD_TOPIC = "esp32/ldr/threshold";
+const char *AUTH_CHANGE_TOPIC = "esp32/auth/change";
 
 void publishSavedWifiList() {
   Preferences preferences;
@@ -1021,6 +1056,50 @@ void handleLdrThresholdMessage(const char* message) {
   updateLdrState();
 }
 
+void handleAuthChangeMessage(const char* message) {
+  if (!REQUIRE_SIGNED_COMMANDS || !authConfigured) {
+    Serial.println("Password changes require signed commands.");
+    return;
+  }
+  // Payload: base64(nonce[12] + AES-GCM(salt[16] + key[32]) + tag[16]).
+  uint8_t payload[12 + AUTH_SALT_LEN + AUTH_KEY_LEN + 16];
+  size_t decodedLength = 0;
+  if (mbedtls_base64_decode(payload, sizeof(payload), &decodedLength,
+                            (const unsigned char*)message, strlen(message)) != 0 ||
+      decodedLength != sizeof(payload)) {
+    Serial.println("Invalid password change payload.");
+    return;
+  }
+
+  uint8_t credentials[AUTH_SALT_LEN + AUTH_KEY_LEN];
+  uint8_t wrappingKey[AUTH_KEY_LEN];
+  String keyContext = String(AUTH_CHANGE_TOPIC) + "|key";
+  if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), authKey, AUTH_KEY_LEN,
+                      (const unsigned char*)keyContext.c_str(), keyContext.length(), wrappingKey) != 0) {
+    Serial.println("Could not derive password change key.");
+    return;
+  }
+  mbedtls_gcm_context gcm;
+  mbedtls_gcm_init(&gcm);
+  int result = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, wrappingKey, AUTH_KEY_LEN * 8);
+  memset(wrappingKey, 0, sizeof(wrappingKey));
+  if (result == 0) {
+    result = mbedtls_gcm_auth_decrypt(
+        &gcm, sizeof(credentials), payload, 12,
+        (const unsigned char*)AUTH_CHANGE_TOPIC, strlen(AUTH_CHANGE_TOPIC),
+        payload + 12 + sizeof(credentials), 16, payload + 12, credentials);
+  }
+  mbedtls_gcm_free(&gcm);
+  if (result != 0) {
+    memset(credentials, 0, sizeof(credentials));
+    Serial.println("Could not authenticate password change.");
+    return;
+  }
+  bool saved = saveAuthMaterial(credentials, credentials + AUTH_SALT_LEN);
+  memset(credentials, 0, sizeof(credentials));
+  Serial.println(saved ? "Access password changed." : "Could not save access password.");
+}
+
 
 void handleWifiAddMessage(const char* message) {
     JsonDocument doc;
@@ -1079,6 +1158,7 @@ const char* ldrEnableTopicName() { return LDR_ENABLE_TOPIC; }
 const char* wifiAddTopicName() { return WIFI_ADD_TOPIC; }
 const char* wifiForgetTopicName() { return WIFI_FORGET_TOPIC; }
 const char* ldrThresholdTopicName() { return LDR_THRESHOLD_TOPIC; }
+const char* authChangeTopicName() { return AUTH_CHANGE_TOPIC; }
 
 const MqttTopic MQTT_TOPICS[] = {
   {colorTopicName,      handleColorMessage},
@@ -1086,7 +1166,8 @@ const MqttTopic MQTT_TOPICS[] = {
   {ldrEnableTopicName,  handleLdrEnableMessage},
   {wifiAddTopicName, handleWifiAddMessage},
   {wifiForgetTopicName, handleWifiForgetMessage},
-  {ldrThresholdTopicName, handleLdrThresholdMessage}
+  {ldrThresholdTopicName, handleLdrThresholdMessage},
+  {authChangeTopicName, handleAuthChangeMessage}
 };
 const size_t MQTT_TOPIC_COUNT = sizeof(MQTT_TOPICS) / sizeof(MQTT_TOPICS[0]);
 
@@ -1103,7 +1184,7 @@ void subscribeMqttTopics() {
 
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   // Room for "<value>;<counter>;<64 hex MAC>" (see ACCESS CONTROL).
-  char message[160];
+  char message[256];
   if (length >= sizeof(message)) {
     return;
   }

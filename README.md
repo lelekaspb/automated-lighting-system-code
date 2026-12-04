@@ -22,15 +22,16 @@ Current behavior:
 
 ## MQTT Topics
 
-The topics are defined in the `MQTT TOPICS` section of [arduino.ino](arduino.ino). Payloads are plain text and must be shorter than 32 characters.
+The topics are defined in the `MQTT TOPICS` section of [arduino.ino](arduino.ino). Commands use the signed format described in the access-control section and must fit within 255 bytes.
 
 | Topic | Payload | Effect |
 | --- | --- | --- |
 | `esp32/led/color` (default; configurable in NVS key `color_topic`) | `R,G,B`, each 0-255, e.g. `255,200,100` | Sets the strip color |
 | `esp32/led/brightness` | `0`-`255` (`255` = 100%) | Sets the strip brightness |
 | `esp32/ldr/enabled` | `1`/`0`, `true`/`false`, `on`/`off` | `1`: automatic lighting (on in the dark, off in the light). `0`: strip stays off |
+| `esp32/auth/change` | Encrypted salt and key | Changes the access password's derived credentials |
 
-Invalid payloads are rejected and reported in the Serial Monitor. Settings are not persisted across reboots unless the message is published with the retain flag. The broker host, port, credentials, client ID and color topic are read from NVS (namespace `mqtt`) or from an optional `mqtt_config.h`; the broker's root certificate is in `mqtt_root_ca.h`.
+Invalid payloads are rejected and reported in the Serial Monitor. Color, brightness and LDR enable settings are not stored in NVS; signed retained commands may be rejected as stale or replayed. The broker host, port, credentials, client ID and color topic are read from NVS (namespace `mqtt`) or from an optional `mqtt_config.h`; the broker's root certificate is in `mqtt_root_ca.h`.
 
 To add a topic, write a handler and add one row to `MQTT_TOPICS[]`; subscribing and dispatching are automatic.
 
@@ -58,6 +59,16 @@ must be connected to the broker for login. The broker must permit the device to
 subscribe to `esp32/auth/request` and publish to `esp32/auth/response/+`. Use
 broker ACLs and separate credentials so no other client can publish responses
 and impersonate the device.
+
+After uploading firmware with `esp32/auth/change`, the web app can change the
+access password. The web app sends a signed, non-retained encrypted salt-and-key
+payload authenticated with the current device key; the password itself is not
+sent over MQTT. Broker ACLs must permit the app to publish and the ESP32 to
+subscribe to this topic. The new credentials are stored together in NVS.
+Legacy credentials are readable until the first change, after which the legacy
+entries are removed. Older firmware cannot read the new format, so a rollback
+requires access-password setup again. Existing web sessions are not revoked
+immediately, but their old keys can no longer control the device.
 
 ## Hardware
 See [ESP32 pin reference](esp32_pin_reference.md) for board details and GPIO notes.
