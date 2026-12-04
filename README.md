@@ -39,7 +39,9 @@ To add a topic, write a handler and add one row to `MQTT_TOPICS[]`; subscribing 
 On startup, the ESP32 scans for networks and tries each saved network before starting its
 `ESP32-Setup` access point. If none connect (or no networks have been saved),
 the setup page is available at `http://192.168.4.1`. Enter the network details
-and an access password, then choose **Set and connect**. On first setup, the
+and an access password, then choose **Set and connect**. New Wi-Fi networks
+require a password of 8–63 bytes, whether added through the portal or MQTT.
+Previously saved networks are not changed. On first setup, the
 access password is stored as a salted key in NVS and is used to log in to the
 web app. On later visits, enter the existing access password to authorize setup;
 this form does not change it. Choose **Save this network for later use** to

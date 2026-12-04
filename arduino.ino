@@ -292,7 +292,8 @@ const char FORM[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta name="viewpo
 <h2>WiFi setup</h2>
 <form method="POST" action="/save">
   <p><input name="ssid" placeholder="SSID" required></p>
-  <p><input name="pass" type="password" placeholder="Wi-Fi password"></p>
+  <p><input name="pass" type="password" placeholder="Wi-Fi password" required></p>
+  <p>Wi-Fi passwords must be 8-63 bytes.</p>
   <p><input name="devpass" type="password" placeholder="Access password (8-64 characters)" minlength="8" maxlength="64" required></p>
   <p>Use your existing access password if one is already set.</p>
   <p><label><input name="save" type="checkbox" value="yes" checked> Save this network for later use</label></p>
@@ -305,14 +306,18 @@ void handleRoot() { server.send_P(200, "text/html", FORM); }
 bool saveWifiCredentials(const String& ssid, const String& password);
 void beginStaConnection(const String& ssid, const String& password, wifi_mode_t mode);
 
+bool validWifiCredentials(const String& ssid, const String& password) {
+  return !ssid.isEmpty() && ssid.length() <= 32 &&
+         password.length() >= 8 && password.length() <= 63;
+}
+
 void handleSave() {
   String ssid = server.arg("ssid");
   String password = server.arg("pass");
   bool saveForLater = server.hasArg("save");
-  if (ssid.isEmpty() || ssid.length() > 32 || password.length() > 63 ||
-      (!password.isEmpty() && password.length() < 8)) {
+  if (!validWifiCredentials(ssid, password)) {
     Serial.println("Rejected Wi-Fi credentials: invalid SSID or password length.");
-    server.send(400, "text/plain", "Invalid Wi-Fi credentials.");
+    server.send(400, "text/plain", "Use an SSID of 1-32 bytes and a Wi-Fi password of 8-63 bytes.");
     return;
   }
 
@@ -1026,8 +1031,7 @@ void handleWifiAddMessage(const char* message) {
   String ssid = doc["ssid"] | "";
   String pass = doc["pass"] | "";
 
-  if (ssid.isEmpty() || ssid.length() > 32 || pass.length() > 63 ||
-      (!pass.isEmpty() && pass.length() < 8)) {
+  if (!validWifiCredentials(ssid, pass)) {
     Serial.println("Rejected Wi-Fi credentials: invalid SSID or password length.");
     return;
   }
