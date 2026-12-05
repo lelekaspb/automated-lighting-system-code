@@ -36,6 +36,10 @@ To add a topic, write a handler and add one row to `MQTT_TOPICS[]`; subscribing 
 
 ## Wi-Fi Setup
 
+Set `ENABLE_WIFI` in the sketch to `true` to enable Wi-Fi and MQTT. When it is
+`false`, the radio is turned off, the setup portal is unavailable (including
+via `W`), and LED, LDR and INA226 operation continues.
+
 On startup, the ESP32 scans for networks and tries each saved network before starting its
 `ESP32-Setup` access point. If none connect (or no networks have been saved),
 the setup page is available at `http://192.168.4.1`. Enter the network details

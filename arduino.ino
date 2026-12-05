@@ -77,6 +77,9 @@
 #define SAMPLE_DELAY_MS  5
 #define LDR_POLL_INTERVAL_MS 1000
 
+// wifi flag for running energy consumption measurements
+#define ENABLE_WIFI false
+
 // ============================================================================
 // SHARED STATE
 // ============================================================================
@@ -1129,6 +1132,9 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 
 void setup() {
   Serial.begin(115200);
+  if (!ENABLE_WIFI) {
+    WiFi.mode(WIFI_OFF);
+  }
   loadMqttConfig();
   loadAuthConfig();
   if (REQUIRE_SIGNED_COMMANDS && !authConfigured) {
@@ -1158,7 +1164,9 @@ void setup() {
   mqttClient.setCallback(onMqttMessage);
   wifiClient.setCACert(mqttRootCa);
 
-  connectWifiOrStartPortal();
+  if (ENABLE_WIFI) {
+    connectWifiOrStartPortal();
+  }
   Serial.println("Send W in Serial Monitor to change Wi-Fi credentials.");
   
   Serial.printf("Test 3.85 V -> %d %%\n", batteryPercent(3.85));   // TEST: expect 58
@@ -1170,17 +1178,23 @@ void loop() {
   if (Serial.available() > 0) {
     char command = Serial.read();
     if (command == 'w' || command == 'W') {
-      requestWifiCredentialChange();
+      if (ENABLE_WIFI) {
+        requestWifiCredentialChange();
+      } else {
+        Serial.println("Wi-Fi is disabled.");
+      }
     } else if (command != '\r' && command != '\n') {
       Serial.println("Unknown command. Send W to change Wi-Fi credentials.");
     }
   }
 
-  if (WiFi.status() == WL_CONNECTED && !timeSyncStarted) {
+  if (ENABLE_WIFI && WiFi.status() == WL_CONNECTED && !timeSyncStarted) {
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
     timeSyncStarted = true;
   }
-  connectMqttIfNeeded();
+  if (ENABLE_WIFI) {
+    connectMqttIfNeeded();
+  }
   mqttClient.loop();
   updateLdrState();
   readInaIfNeeded();
