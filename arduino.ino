@@ -8,8 +8,11 @@
 #include <string.h>
 #include <time.h>
 #include <esp_random.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/gcm.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pkcs5.h>
+#include <mbedtls/platform_util.h>
 #include "mqtt_root_ca.h"
 #include <ArduinoJson.h>
 #include <Wire.h>
@@ -78,7 +81,7 @@
 #define LDR_POLL_INTERVAL_MS 1000
 
 // wifi flag for running energy consumption measurements
-#define ENABLE_WIFI false
+#define ENABLE_WIFI true
 
 // ============================================================================
 // SHARED STATE
@@ -156,13 +159,25 @@ void loadAuthConfig() {
   authConfigured = false;
   Preferences preferences;
   if (!preferences.begin("auth", true)) {
+    Serial.println("Could not open access credentials.");
     return;
   }
-  if (preferences.getBytesLength("key") == AUTH_KEY_LEN &&
+  size_t credentialsLength = preferences.getBytesLength("credentials");
+  if (credentialsLength == AUTH_SALT_LEN + AUTH_KEY_LEN) {
+    uint8_t credentials[AUTH_SALT_LEN + AUTH_KEY_LEN];
+    if (preferences.getBytes("credentials", credentials, sizeof(credentials)) == sizeof(credentials)) {
+      memcpy(authSalt, credentials, AUTH_SALT_LEN);
+      memcpy(authKey, credentials + AUTH_SALT_LEN, AUTH_KEY_LEN);
+      authConfigured = true;
+    }
+    mbedtls_platform_zeroize(credentials, sizeof(credentials));
+  } else if (credentialsLength == 0 &&
+      preferences.getBytesLength("key") == AUTH_KEY_LEN &&
       preferences.getBytesLength("salt") == AUTH_SALT_LEN) {
-    preferences.getBytes("key", authKey, AUTH_KEY_LEN);
-    preferences.getBytes("salt", authSalt, AUTH_SALT_LEN);
-    authConfigured = true;
+    authConfigured = preferences.getBytes("key", authKey, AUTH_KEY_LEN) == AUTH_KEY_LEN &&
+                     preferences.getBytes("salt", authSalt, AUTH_SALT_LEN) == AUTH_SALT_LEN;
+  } else if (credentialsLength != 0) {
+    Serial.println("Stored access credentials are invalid.");
   }
   preferences.end();
 }
@@ -177,36 +192,49 @@ bool verifyAuthPassword(const String& password) {
          constantTimeEquals(candidate, authKey, AUTH_KEY_LEN);
 }
 
-bool saveAuthPassword(const String& password) {
-  uint8_t salt[AUTH_SALT_LEN];
-  uint8_t key[AUTH_KEY_LEN];
-  esp_fill_random(salt, sizeof(salt));
-  if (!deriveAuthKey(password, salt, key)) {
-    return false;
-  }
-
+bool saveAuthCredentials(const uint8_t* salt, const uint8_t* key) {
+  uint8_t credentials[AUTH_SALT_LEN + AUTH_KEY_LEN];
+  memcpy(credentials, salt, AUTH_SALT_LEN);
+  memcpy(credentials + AUTH_SALT_LEN, key, AUTH_KEY_LEN);
   Preferences preferences;
   if (!preferences.begin("auth", false)) {
+    mbedtls_platform_zeroize(credentials, sizeof(credentials));
     return false;
   }
-  bool saved = preferences.putBytes("salt", salt, sizeof(salt)) == sizeof(salt) &&
-               preferences.putBytes("key", key, sizeof(key)) == sizeof(key);
+  bool saved = preferences.putBytes("credentials", credentials, sizeof(credentials)) == sizeof(credentials);
+  if (saved) {
+    bool removedKey = !preferences.isKey("key") || preferences.remove("key");
+    bool removedSalt = !preferences.isKey("salt") || preferences.remove("salt");
+    if (!removedKey || !removedSalt) {
+      Serial.println("Could not remove legacy access credentials.");
+    }
+  }
   preferences.end();
+  mbedtls_platform_zeroize(credentials, sizeof(credentials));
   if (!saved) {
     return false;
   }
 
-  memcpy(authSalt, salt, sizeof(salt));
-  memcpy(authKey, key, sizeof(key));
+  memcpy(authSalt, salt, AUTH_SALT_LEN);
+  memcpy(authKey, key, AUTH_KEY_LEN);
   authConfigured = true;
   lastAcceptedCounter = 0;
   return true;
 }
 
+bool saveAuthPassword(const String& password) {
+  uint8_t salt[AUTH_SALT_LEN];
+  uint8_t key[AUTH_KEY_LEN];
+  esp_fill_random(salt, sizeof(salt));
+  bool saved = deriveAuthKey(password, salt, key) && saveAuthCredentials(salt, key);
+  mbedtls_platform_zeroize(key, sizeof(key));
+  return saved;
+}
+
 // Verifies "<value>;<counter>;<mac>" and, on success, cuts `message` down to
 // just <value> so the topic handler sees the plain payload.
-bool authenticateCommand(const char* topic, char* message) {
-  if (!REQUIRE_SIGNED_COMMANDS) {
+bool authenticateCommand(const char* topic, char* message, bool requireSignature) {
+  if (!REQUIRE_SIGNED_COMMANDS && !requireSignature) {
     return true;
   }
   if (!authConfigured) {
@@ -290,7 +318,7 @@ const char *AP_PASSWORD = "setup1234";
 WebServer server(80);
 bool portalConnected = false;
 
-const char FORM[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+const char FORM[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ESP32 Setup</title></head><body>
 <h2>WiFi setup</h2>
 <form method="POST" action="/save">
@@ -303,7 +331,7 @@ const char FORM[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta name="viewpo
 </form></body></html>
 )HTML";
 
-void handleRoot() { server.send_P(200, "text/html", FORM); }
+void handleRoot() { server.send_P(200, "text/html; charset=utf-8", FORM); }
 
 bool saveWifiCredentials(const String& ssid, const String& password);
 void beginStaConnection(const String& ssid, const String& password, wifi_mode_t mode);
@@ -312,10 +340,14 @@ void handleSave() {
   String ssid = server.arg("ssid");
   String password = server.arg("pass");
   bool saveForLater = server.hasArg("save");
-  if (ssid.isEmpty() || ssid.length() > 32 || password.length() > 63 ||
-      (!password.isEmpty() && password.length() < 8)) {
-    Serial.println("Rejected Wi-Fi credentials: invalid SSID or password length.");
-    server.send(400, "text/plain", "Invalid Wi-Fi credentials.");
+  if (ssid.isEmpty() || ssid.length() > 32) {
+    Serial.println("Rejected Wi-Fi credentials: network name must be 1-32 bytes.");
+    server.send(400, "text/plain", "Network name must be 1-32 bytes.");
+    return;
+  }
+  if (password.length() > 63 || (!password.isEmpty() && password.length() < 8)) {
+    Serial.println("Rejected Wi-Fi credentials: password must be empty or 8-63 bytes.");
+    server.send(400, "text/plain", "Wi-Fi password must be empty or 8-63 bytes.");
     return;
   }
 
@@ -847,6 +879,7 @@ void loadMqttConfig() {
 
 void subscribeMqttTopics();  // defined in the MQTT TOPICS section
 void publishSavedWifiList();
+void publishCurrentWifiNetwork();
 
 void connectMqttIfNeeded() {
   if (mqttClient.connected() || WiFi.status() != WL_CONNECTED || mqttConfig.serverHost.isEmpty()) {
@@ -874,6 +907,7 @@ void connectMqttIfNeeded() {
     Serial.println("Connected to MQTT.");
     subscribeMqttTopics();
     publishSavedWifiList();
+    publishCurrentWifiNetwork();
   } else {
     Serial.printf("MQTT connection failed, state %d\n", mqttClient.state());
   }
@@ -882,9 +916,10 @@ void connectMqttIfNeeded() {
 
 // ============================================================================
 // MQTT TOPICS
-// All topics the ESP32 listens to live in this section. Every payload must be
-// signed (see ACCESS CONTROL): "<payload>;<counter>;<mac>". The payloads below
-// are the plain values after verification.
+// The command payloads below are plain values before signing. Commands use
+// "<payload>;<counter>;<mac>" (see ACCESS CONTROL) when signatures are enabled;
+// password changes always require a signature. Login requests and reports do
+// not use that command format.
 //
 //   Topic                  Payload                 Effect
 //   ---------------------  ----------------------  ----------------------------
@@ -892,11 +927,19 @@ void connectMqttIfNeeded() {
 //                          (default esp32/led/color, configurable in NVS)
 //   esp32/led/brightness   0-255                   Sets strip brightness
 //   esp32/ldr/enabled      1/0, true/false, on/off Automatic lighting on / off (0 = strip stays off)
+//   esp32/ldr/threshold    0-3995                  Saves dark threshold in NVS
 //   esp32/wifi/add         {"ssid":"..","pass":".."} Saves a Wi-Fi network in NVS (do NOT retain)
 //   esp32/wifi/forget      "<ssid>" or "all"       Removes one / all saved Wi-Fi networks (do NOT retain)
+//   esp32/wifi/saved       JSON array of SSIDs     Retained report from the ESP32
+//   esp32/wifi/connect     JSON id and base64 SSID Switches to a saved network (do NOT retain)
+//   esp32/wifi/current     JSON object with SSID   Last connected network report (retained)
+//   esp32/wifi/result/<id> signed JSON result      Result of a network switch (not retained)
+//   esp32/auth/change      encrypted salt and key  Changes the access password (do NOT retain)
+//   esp32/auth/request     identifier|challenge    Requests a login challenge response
+//   esp32/auth/response/<id> salt|HMAC             Login response from the ESP32
 //
-// To add a topic: write a handler, add a name constant (if fixed), and add one
-// row to MQTT_TOPICS below. Subscribing and dispatching are automatic.
+// Ordinary command topics are subscribed and dispatched through MQTT_TOPICS.
+// Authentication topics are handled separately; reports are published only.
 // ============================================================================
 
 const char *BRIGHTNESS_TOPIC = "esp32/led/brightness";
@@ -904,7 +947,20 @@ const char *LDR_ENABLE_TOPIC = "esp32/ldr/enabled";
 const char *WIFI_ADD_TOPIC = "esp32/wifi/add";
 const char *WIFI_FORGET_TOPIC = "esp32/wifi/forget";
 const char *WIFI_SAVED_TOPIC = "esp32/wifi/saved";
+const char *WIFI_CONNECT_TOPIC = "esp32/wifi/connect";
+const char *WIFI_CURRENT_TOPIC = "esp32/wifi/current";
+const char *WIFI_RESULT_PREFIX = "esp32/wifi/result/";
 const char *LDR_THRESHOLD_TOPIC = "esp32/ldr/threshold";
+
+void publishCurrentWifiNetwork() {
+  JsonDocument doc;
+  doc["ssid"] = WiFi.SSID();
+  char buffer[256];
+  if (measureJson(doc) >= sizeof(buffer) || serializeJson(doc, buffer, sizeof(buffer)) == 0 ||
+      !mqttClient.publish(WIFI_CURRENT_TOPIC, buffer, true)) {
+    Serial.println("Could not publish current Wi-Fi network.");
+  }
+}
 
 void publishSavedWifiList() {
   Preferences preferences;
@@ -935,6 +991,50 @@ void publishSavedWifiList() {
 }
 const char *AUTH_REQUEST_TOPIC = "esp32/auth/request";
 const char *AUTH_RESPONSE_PREFIX = "esp32/auth/response/";
+const char *AUTH_CHANGE_TOPIC = "esp32/auth/change";
+
+void handleAuthChange(const char* message) {
+  const size_t nonceLength = 12;
+  const size_t credentialsLength = AUTH_SALT_LEN + AUTH_KEY_LEN;
+  const size_t tagLength = 16;
+  uint8_t payload[nonceLength + credentialsLength + tagLength];
+  size_t payloadLength = 0;
+  if (mbedtls_base64_decode(payload, sizeof(payload), &payloadLength,
+                            (const unsigned char*)message, strlen(message)) != 0 ||
+      payloadLength != sizeof(payload)) {
+    Serial.println("Rejected password change: invalid payload.");
+    return;
+  }
+
+  String keyContext = String(AUTH_CHANGE_TOPIC) + "|key";
+  uint8_t wrappingKey[AUTH_KEY_LEN];
+  uint8_t credentials[credentialsLength];
+  int result = mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+                               authKey, AUTH_KEY_LEN,
+                               (const unsigned char*)keyContext.c_str(), keyContext.length(),
+                               wrappingKey);
+  mbedtls_gcm_context gcm;
+  mbedtls_gcm_init(&gcm);
+  if (result == 0) {
+    result = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, wrappingKey, 256);
+  }
+  if (result == 0) {
+    result = mbedtls_gcm_auth_decrypt(&gcm, credentialsLength, payload, nonceLength,
+                                      (const unsigned char*)AUTH_CHANGE_TOPIC, strlen(AUTH_CHANGE_TOPIC),
+                                      payload + nonceLength + credentialsLength, tagLength,
+                                      payload + nonceLength, credentials);
+  }
+  mbedtls_gcm_free(&gcm);
+  mbedtls_platform_zeroize(wrappingKey, sizeof(wrappingKey));
+  if (result != 0) {
+    Serial.println("Rejected password change: invalid encryption or authentication.");
+  } else if (!saveAuthCredentials(credentials, credentials + AUTH_SALT_LEN)) {
+    Serial.println("Could not save new access credentials.");
+  } else {
+    Serial.println("Access password changed.");
+  }
+  mbedtls_platform_zeroize(credentials, sizeof(credentials));
+}
 
 void handleAuthRequest(const char* message) {
   // The request is a random response identifier followed by a random challenge.
@@ -1010,10 +1110,19 @@ void handleLdrThresholdMessage(const char* message) {
     return;
   }
 
+  Serial.printf("Requested LDR threshold value: %d\n", value);
   darkThreshold = value;
-  saveLdrThreshold(value);
-  Serial.printf("LDR threshold: dark below %d, bright above %d\n",
+  bool saved = saveLdrThreshold(value);
+  Serial.printf("LDR threshold applied: dark below %d, bright above %d\n",
                 darkThreshold, darkThreshold + THRESHOLD_GAP);
+  if (saved) {
+    Serial.println("LDR threshold saved; it will be restored after restart.");
+  } else {
+    Serial.println("Could not save LDR threshold; the change may be lost after restart.");
+  }
+  if (!ldrEnabled) {
+    Serial.println("LDR control is disabled; the threshold will be used when it is enabled.");
+  }
 
   lastLdrRead = 0;      
   updateLdrState();
@@ -1067,6 +1176,151 @@ void handleWifiForgetMessage(const char* message) {
     Serial.printf("No saved Wi-Fi network named: %s\n", ssid.c_str());
   }
 }
+
+enum WifiSwitchState { WIFI_SWITCH_IDLE, WIFI_SWITCH_PENDING, WIFI_SWITCH_TARGET, WIFI_SWITCH_ROLLBACK };
+WifiSwitchState wifiSwitchState = WIFI_SWITCH_IDLE;
+String wifiSwitchId;
+String wifiSwitchTarget;
+String wifiSwitchTargetPassword;
+String wifiSwitchPrevious;
+String wifiSwitchPreviousPassword;
+uint32_t wifiSwitchStartedAt = 0;
+uint32_t wifiSwitchLastProgressAt = 0;
+const uint32_t WIFI_SWITCH_TIMEOUT_MS = 30000;
+
+bool publishWifiSwitchResult(const String& id, const char* status, const String& ssid) {
+  String topic = String(WIFI_RESULT_PREFIX) + id;
+  String signedData = topic + "|" + status + "|" + ssid;
+  uint8_t mac[32];
+  if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), authKey, AUTH_KEY_LEN,
+                      (const unsigned char*)signedData.c_str(), signedData.length(), mac) != 0) {
+    Serial.println("Could not sign Wi-Fi switch result.");
+    return false;
+  }
+  char macHex[65];
+  toHex(mac, sizeof(mac), macHex);
+  JsonDocument doc;
+  doc["status"] = status;
+  doc["ssid"] = ssid;
+  doc["mac"] = macHex;
+  char buffer[384];
+  if (measureJson(doc) >= sizeof(buffer) || serializeJson(doc, buffer, sizeof(buffer)) == 0 ||
+      !mqttClient.publish(topic.c_str(), buffer)) {
+    Serial.println("Could not publish Wi-Fi switch result.");
+    return false;
+  }
+  return true;
+}
+
+void handleWifiConnectMessage(const char* message) {
+  JsonDocument doc;
+  if (deserializeJson(doc, message) || !doc["id"].is<const char*>() ||
+      !doc["ssid"].is<const char*>()) {
+    Serial.println("Rejected Wi-Fi switch: invalid request.");
+    return;
+  }
+  String id = doc["id"].as<String>();
+  const char* encodedSsid = doc["ssid"].as<const char*>();
+  unsigned char ssidBytes[33];
+  size_t ssidLength = 0;
+  if (id.length() != 32 ||
+      mbedtls_base64_decode(ssidBytes, 32, &ssidLength,
+                            (const unsigned char*)encodedSsid, strlen(encodedSsid)) != 0 ||
+      ssidLength == 0 || ssidLength > 32 || memchr(ssidBytes, '\0', ssidLength) != nullptr) {
+    Serial.println("Rejected Wi-Fi switch: invalid request.");
+    return;
+  }
+  ssidBytes[ssidLength] = '\0';
+  String ssid = (const char*)ssidBytes;
+  for (size_t i = 0; i < id.length(); i++) {
+    if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) {
+      Serial.println("Rejected Wi-Fi switch: invalid request ID.");
+      return;
+    }
+  }
+  if (wifiSwitchState != WIFI_SWITCH_IDLE || WiFi.status() != WL_CONNECTED) {
+    Serial.println("Rejected Wi-Fi switch: device is busy or offline.");
+    publishWifiSwitchResult(id, "rejected", WiFi.SSID());
+    return;
+  }
+  if (ssid == WiFi.SSID()) {
+    publishWifiSwitchResult(id, "connected", ssid);
+    return;
+  }
+  if (!loadWifiNetworks()) {
+    Serial.println("Rejected Wi-Fi switch: no saved networks.");
+    publishWifiSwitchResult(id, "rejected", WiFi.SSID());
+    return;
+  }
+  int index = -1;
+  for (uint8_t i = 0; i < savedWifiNetworkCount; i++) {
+    if (savedWifiNetworks[i].ssid == ssid) {
+      index = i;
+      break;
+    }
+  }
+  if (index < 0) {
+    Serial.println("Rejected Wi-Fi switch: network is not saved.");
+    publishWifiSwitchResult(id, "rejected", WiFi.SSID());
+    return;
+  }
+  wifiSwitchId = id;
+  wifiSwitchTarget = ssid;
+  wifiSwitchTargetPassword = savedWifiNetworks[index].password;
+  wifiSwitchPrevious = WiFi.SSID();
+  wifiSwitchPreviousPassword = WiFi.psk();
+  wifiSwitchState = WIFI_SWITCH_PENDING;
+  Serial.printf("Switching Wi-Fi to %s.\n", ssid.c_str());
+}
+
+void updateWifiSwitch() {
+  if (wifiSwitchState == WIFI_SWITCH_IDLE) return;
+  if (wifiSwitchState == WIFI_SWITCH_PENDING) {
+    mqttClient.disconnect();
+    beginStaConnection(wifiSwitchTarget, wifiSwitchTargetPassword, WIFI_STA);
+    wifiSwitchTargetPassword = "";
+    wifiSwitchStartedAt = millis();
+    wifiSwitchLastProgressAt = wifiSwitchStartedAt;
+    lastMqttAttempt = 0;
+    wifiSwitchState = WIFI_SWITCH_TARGET;
+    return;
+  }
+
+  if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
+    const char* result = wifiSwitchState == WIFI_SWITCH_TARGET ? "connected" : "rolled_back";
+    if (publishWifiSwitchResult(wifiSwitchId, result, WiFi.SSID())) {
+      Serial.printf("Wi-Fi switch %s: %s\n", result, WiFi.SSID().c_str());
+      wifiSwitchPreviousPassword = "";
+      wifiSwitchState = WIFI_SWITCH_IDLE;
+    }
+    return;
+  }
+
+  if (millis() - wifiSwitchLastProgressAt >= 5000) {
+    Serial.printf("Wi-Fi switch %s: WiFi status=%d, MQTT state=%d\n",
+                  wifiSwitchState == WIFI_SWITCH_TARGET ? "target" : "rollback",
+                  WiFi.status(), mqttClient.state());
+    wifiSwitchLastProgressAt = millis();
+  }
+  if (millis() - wifiSwitchStartedAt >= WIFI_SWITCH_TIMEOUT_MS) {
+    if (wifiSwitchState == WIFI_SWITCH_TARGET) {
+      Serial.println("Wi-Fi switch failed; returning to previous network.");
+      mqttClient.disconnect();
+      beginStaConnection(wifiSwitchPrevious, wifiSwitchPreviousPassword, WIFI_STA);
+      wifiSwitchState = WIFI_SWITCH_ROLLBACK;
+      lastMqttAttempt = 0;
+    } else if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("Could not restore Wi-Fi yet; retrying previous network.");
+      beginStaConnection(wifiSwitchPrevious, wifiSwitchPreviousPassword, WIFI_STA);
+      lastMqttAttempt = 0;
+    } else {
+      Serial.println("Waiting for MQTT on the previous network.");
+    }
+    wifiSwitchStartedAt = millis();
+    wifiSwitchLastProgressAt = wifiSwitchStartedAt;
+  }
+}
+
 struct MqttTopic {
   const char* (*name)();
   void (*handler)(const char* message);
@@ -1077,6 +1331,7 @@ const char* brightnessTopicName() { return BRIGHTNESS_TOPIC; }
 const char* ldrEnableTopicName() { return LDR_ENABLE_TOPIC; }
 const char* wifiAddTopicName() { return WIFI_ADD_TOPIC; }
 const char* wifiForgetTopicName() { return WIFI_FORGET_TOPIC; }
+const char* wifiConnectTopicName() { return WIFI_CONNECT_TOPIC; }
 const char* ldrThresholdTopicName() { return LDR_THRESHOLD_TOPIC; }
 
 const MqttTopic MQTT_TOPICS[] = {
@@ -1085,6 +1340,7 @@ const MqttTopic MQTT_TOPICS[] = {
   {ldrEnableTopicName,  handleLdrEnableMessage},
   {wifiAddTopicName, handleWifiAddMessage},
   {wifiForgetTopicName, handleWifiForgetMessage},
+  {wifiConnectTopicName, handleWifiConnectMessage},
   {ldrThresholdTopicName, handleLdrThresholdMessage}
 };
 const size_t MQTT_TOPIC_COUNT = sizeof(MQTT_TOPICS) / sizeof(MQTT_TOPICS[0]);
@@ -1092,6 +1348,9 @@ const size_t MQTT_TOPIC_COUNT = sizeof(MQTT_TOPICS) / sizeof(MQTT_TOPICS[0]);
 void subscribeMqttTopics() {
   if (!mqttClient.subscribe(AUTH_REQUEST_TOPIC)) {
     Serial.println("Could not subscribe to login requests.");
+  }
+  if (!mqttClient.subscribe(AUTH_CHANGE_TOPIC)) {
+    Serial.println("Could not subscribe to password changes.");
   }
   for (size_t i = 0; i < MQTT_TOPIC_COUNT; i++) {
     const char* name = MQTT_TOPICS[i].name();
@@ -1102,8 +1361,9 @@ void subscribeMqttTopics() {
 
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   // Room for "<value>;<counter>;<64 hex MAC>" (see ACCESS CONTROL).
-  char message[160];
+  char message[256];
   if (length >= sizeof(message)) {
+    Serial.println("Rejected MQTT message: payload too large.");
     return;
   }
 
@@ -1115,9 +1375,19 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     return;
   }
 
+  if (strcmp(topic, AUTH_CHANGE_TOPIC) == 0) {
+    if (authenticateCommand(topic, message, true)) {
+      handleAuthChange(message);
+    }
+    return;
+  }
+
   for (size_t i = 0; i < MQTT_TOPIC_COUNT; i++) {
     if (strcmp(topic, MQTT_TOPICS[i].name()) == 0) {
-      if (authenticateCommand(topic, message)) {
+      if (strcmp(topic, LDR_THRESHOLD_TOPIC) == 0) {
+        Serial.println("Received LDR threshold command.");
+      }
+      if (authenticateCommand(topic, message, strcmp(topic, WIFI_CONNECT_TOPIC) == 0)) {
         MQTT_TOPICS[i].handler(message);
       }
       return;
@@ -1165,6 +1435,12 @@ void setup() {
   wifiClient.setCACert(mqttRootCa);
 
   if (ENABLE_WIFI) {
+    WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+      Serial.printf("Wi-Fi disconnected; reason=%u\n", (unsigned int)info.wifi_sta_disconnected.reason);
+    }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t) {
+      Serial.println("Wi-Fi obtained an IP address.");
+    }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
     connectWifiOrStartPortal();
   }
   Serial.println("Send W in Serial Monitor to change Wi-Fi credentials.");
@@ -1196,6 +1472,7 @@ void loop() {
     connectMqttIfNeeded();
   }
   mqttClient.loop();
+  updateWifiSwitch();
   updateLdrState();
   readInaIfNeeded();
   

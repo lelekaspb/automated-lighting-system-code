@@ -50,6 +50,9 @@ this form does not change it. Choose **Save this network for later use** to
 retain the Wi-Fi credentials. Leaving the box
 unchecked connects for the current session only. Up to 10 networks can be
 saved; adding an already-saved SSID updates its password.
+The portal submits text as UTF-8: network names must be 1-32 bytes, and Wi-Fi
+passwords must be empty or 8-63 bytes. Non-ASCII characters can use multiple
+bytes.
 
 Send `W` in the Serial Monitor to open the setup portal again without deleting
 saved networks. Credentials from older versions of the sketch are retained and
@@ -60,6 +63,22 @@ must be connected to the broker for login. The broker must permit the device to
 subscribe to `esp32/auth/request` and publish to `esp32/auth/response/+`. Use
 broker ACLs and separate credentials so no other client can publish responses
 and impersonate the device.
+
+The web app can also change the access password while the device is online.
+The broker must allow the device to subscribe to `esp32/auth/change` and the
+web app to publish to it. The device verifies the signed request and decrypts
+the new salt and derived key before saving them together. Existing credentials
+remain usable after upgrading; once changed, older firmware cannot read the
+new credential format.
+
+The settings page can request a temporary switch to a saved Wi-Fi network. The
+ESP32 attempts to restore its previous connection if the target network or MQTT
+broker cannot be reached. The selection does not change the startup order.
+The broker must allow the ESP32 to subscribe to `esp32/wifi/connect` and
+publish to `esp32/wifi/current` and `esp32/wifi/result/+`, and allow the web
+app the reverse. The current-network report is retained and can be stale.
+During a switch, the Serial Monitor reports Wi-Fi and MQTT status every five
+seconds and logs Wi-Fi disconnect reason codes without printing passwords.
 
 ## Hardware
 See [ESP32 pin reference](esp32_pin_reference.md) for board details and GPIO notes.
@@ -139,6 +158,11 @@ The current sketch uses these settings:
 `BRIGHT_THRESHOLD` and `DARK_THRESHOLD` create a hysteresis range. A reading above `320` marks the environment as bright, a reading below `220` marks it as dark, and readings between them keep the previous state.
 
 To tune the controller for a different room, watch the `LDR: <value>` lines in the Serial Monitor in bright and dark conditions, then set the dark threshold below typical dim readings and the bright threshold above typical bright readings. Keep a gap between them.
+
+When a threshold command arrives, the Serial Monitor reports whether it was
+accepted, the applied dark and bright thresholds, and whether saving succeeded.
+Use 115200 baud. If LDR control is disabled, the new threshold takes effect
+when it is enabled.
 
 The sensor is polled every `LDR_POLL_INTERVAL_MS` (1 second). The sketch does not use deep sleep.
 
