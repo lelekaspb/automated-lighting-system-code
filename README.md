@@ -71,6 +71,13 @@ the new salt and derived key before saving them together. Existing credentials
 remain usable after upgrading; once changed, older firmware cannot read the
 new credential format.
 
+When the INA226 is available, the ESP32 publishes a retained `esp32/battery`
+report every minute with the reading's Unix timestamp. At 2.5 V or above it
+includes voltage, estimated charge, and current; below 2.5 V it reports
+`low_voltage` instead. Low voltage does not establish whether a battery is
+connected. The broker must permit the device to publish and the web app to
+subscribe. A retained report can be stale and is not proof the device is online.
+
 The settings page can request a temporary switch to a saved Wi-Fi network. The
 ESP32 attempts to restore its previous connection if the target network or MQTT
 broker cannot be reached. The selection does not change the startup order.

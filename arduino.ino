@@ -103,7 +103,14 @@ uint16_t darkThreshold = DARK_THRESHOLD;
 INA226_WE ina226 = INA226_WE(0x40);      
 bool inaReady = false;                   
 uint32_t lastInaRead = 0;                
-#define INA_INTERVAL_MS 5000 
+#define INA_INTERVAL_MS 5000
+#define BATTERY_PUBLISH_INTERVAL_MS 60000
+float batteryVoltage = 0;
+float batteryCurrent = 0;
+int batteryPercentValue = 0;
+bool batteryReadingAvailable = false;
+time_t batteryReadingAt = 0;
+uint32_t lastBatteryPublish = 0;
 
 // MQTT
 WiFiClientSecure wifiClient;
@@ -810,6 +817,8 @@ void setupIna() {
   inaReady = ina226.init();
   if (inaReady) {
     ina226.setResistorRange(0.1, 0.8);   // R100 shunt = 0.1 ohm, max ~0.8 A
+    ina226.setAverage(INA226_AVERAGE_256);
+    ina226.setConversionTime(INA226_CONV_TIME_8244); // ~4.2 s per reading
     Serial.println("INA226 ready.");
   } else {
     Serial.println("INA226 not found, continuing without it.");
@@ -847,10 +856,30 @@ void readInaIfNeeded() {
   lastInaRead = millis();
 
   ina226.readAndClearFlags();
+  if (ina226.getI2cErrorCode() != 0 || ina226.overflow) {
+    batteryReadingAvailable = false;
+    Serial.println("Could not read INA226 flags or measurement overflowed.");
+    return;
+  }
   float voltage = ina226.getBusVoltage_V();
+  if (ina226.getI2cErrorCode() != 0) {
+    batteryReadingAvailable = false;
+    Serial.println("Could not read INA226 bus voltage.");
+    return;
+  }
   float current = ina226.getCurrent_mA();
+  if (ina226.getI2cErrorCode() != 0 || !isfinite(voltage) || !isfinite(current)) {
+    batteryReadingAvailable = false;
+    Serial.println("Could not read INA226 current or measurement is invalid.");
+    return;
+  }
   int percent = batteryPercent(voltage);                                     // NEW
   Serial.printf("Battery: %.2f V  %d %%   Current: %.1f mA\n", voltage, percent, current);
+  batteryVoltage = voltage;
+  batteryCurrent = current;
+  batteryPercentValue = percent;
+  batteryReadingAt = time(nullptr);
+  batteryReadingAvailable = true;
 }
 // ============================== end BATTERY =================================
 struct MqttConfig {
@@ -881,6 +910,35 @@ void subscribeMqttTopics();  // defined in the MQTT TOPICS section
 void publishSavedWifiList();
 void publishCurrentWifiNetwork();
 
+const char *BATTERY_TOPIC = "esp32/battery";
+
+void publishBatteryIfNeeded()
+{
+  if (!batteryReadingAvailable || batteryReadingAt < 1700000000 || !mqttClient.connected())
+    return;
+  if (lastBatteryPublish != 0 && millis() - lastBatteryPublish < BATTERY_PUBLISH_INTERVAL_MS)
+    return;
+  JsonDocument doc;
+  if (batteryVoltage < 2.5) {
+    doc["status"] = "low_voltage";
+  } else {
+    doc["status"] = "measured";
+    doc["voltage"] = serialized(String(batteryVoltage, 2));
+    doc["percent"] = batteryPercentValue;
+    doc["current_mA"] = serialized(String(batteryCurrent, 1));
+  }
+  doc["timestamp"] = (int64_t)batteryReadingAt;
+  char buffer[128];
+  if (serializeJson(doc, buffer, sizeof(buffer)) > 0 &&
+      mqttClient.publish(BATTERY_TOPIC, buffer, true))
+  {
+    lastBatteryPublish = millis();
+  } else {
+    Serial.println("Could not publish battery report.");
+    lastBatteryPublish = millis();
+  }
+}
+
 void connectMqttIfNeeded() {
   if (mqttClient.connected() || WiFi.status() != WL_CONNECTED || mqttConfig.serverHost.isEmpty()) {
     return;
@@ -904,6 +962,7 @@ void connectMqttIfNeeded() {
   }
 
   if (connected) {
+    lastBatteryPublish = 0;
     Serial.println("Connected to MQTT.");
     subscribeMqttTopics();
     publishSavedWifiList();
@@ -928,6 +987,7 @@ void connectMqttIfNeeded() {
 //   esp32/led/brightness   0-255                   Sets strip brightness
 //   esp32/ldr/enabled      1/0, true/false, on/off Automatic lighting on / off (0 = strip stays off)
 //   esp32/ldr/threshold    0-3995                  Saves dark threshold in NVS
+//   esp32/battery          status, timestamp, optional readings  Retained battery report
 //   esp32/wifi/add         {"ssid":"..","pass":".."} Saves a Wi-Fi network in NVS (do NOT retain)
 //   esp32/wifi/forget      "<ssid>" or "all"       Removes one / all saved Wi-Fi networks (do NOT retain)
 //   esp32/wifi/saved       JSON array of SSIDs     Retained report from the ESP32
@@ -1475,7 +1535,8 @@ void loop() {
   updateWifiSwitch();
   updateLdrState();
   readInaIfNeeded();
-  
+  publishBatteryIfNeeded();
+
   static bool wasConnected = false;                       // DEBUG
   if (wasConnected && !mqttClient.connected()) {
     Serial.printf("MQTT disconnected! state=%d, WiFi=%d\n",
