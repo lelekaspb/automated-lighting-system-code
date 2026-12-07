@@ -7,7 +7,7 @@ An ambient light-reactive LED strip controller built with an ESP32, a WS2812B LE
 - Reads ambient light through GPIO34 using the ESP32 ADC (Analog-to-Digital Converter), once per second, and prints `LDR: <value>` to the Serial Monitor.
 - Averages 12 sensor samples to reduce noise.
 - Uses separate bright and dark thresholds (hysteresis) to avoid rapid flickering around the light boundary.
-- Drives 137 WS2812B LEDs through GPIO16 using FastLED.
+- Drives one to 137 compatible WS2812B LEDs through GPIO16 using FastLED, without configuring the strip length.
 - Runs a short startup LED test before reading the sensor.
 - Connects to Wi-Fi and an MQTT broker (TLS) to receive commands.
 - The automatic lighting can be switched on and off at runtime (`setLdrEnabled()`, or the `esp32/ldr/enabled` topic).
@@ -58,12 +58,14 @@ retain the Wi-Fi credentials. Leaving the box
 unchecked connects for the current session only. Up to 10 networks can be
 saved; adding an already-saved SSID updates its password.
 The portal submits text as UTF-8: network names must be 1-32 bytes, and Wi-Fi
-passwords must be empty or 8-63 bytes. Non-ASCII characters can use multiple
-bytes.
+passwords must be 8-63 bytes. Open networks are not supported. Non-ASCII
+characters can use multiple bytes.
 
 Send `W` in the Serial Monitor to open the setup portal again without deleting
-saved networks. Credentials from older versions of the sketch are retained and
-tried as a saved network.
+saved networks. Previously saved credentials are retained, but networks with
+passwords outside the 8-63-byte limit are skipped and cannot be selected until
+their credentials are updated. If no usable saved network connects, the setup
+portal opens.
 
 The web app verifies the access password using an MQTT challenge; the ESP32
 must be connected to the broker for login. The broker must permit the device to
@@ -100,7 +102,7 @@ See [ESP32 pin reference](esp32_pin_reference.md) for board details and GPIO not
 | Component | Details |
 | --- | --- |
 | Microcontroller | ESP32 development board |
-| LED strip | WS2812B / NeoPixel strip, 137 LEDs |
+| LED strip | WS2812B / NeoPixel, 1-137 LEDs, GRB color order |
 | Light sensor | LDR (photoresistor) |
 | Divider resistor | 2.2k ohm pull-down resistor |
 | Solar panel | 12V panel, charges the batteries |
@@ -135,21 +137,34 @@ Important wiring notes:
 - At full brightness the strip's light can reach the LDR and cause on/off flicker; shield the LDR from the strip.
 - The ESP32 and the 5V LED power supply still need a common system ground reference.
 - GPIO34 is input-only, which is suitable for analog sensing.
-- WS2812B strips can draw substantial current. Use a 5V supply that is rated for the strip's expected load; do not power 137 LEDs from the ESP32 board's 5V/USB pin.
+- WS2812B strips can draw substantial current. Use a 5V supply rated for the connected strip's expected load; do not power a long strip from the ESP32 board's 5V/USB pin.
+
+### Replacing the LED strip
+
+Disconnect power before connecting or replacing the LED strip. Any compatible
+WS2812B strip or single pixel with 1-137 LEDs can be used without changing a
+setting. The controller always sends data for 137 pixels; a shorter strip
+ignores the extra data. WS2812B pixels do not report their count, so the
+controller cannot detect the strip length. LEDs beyond the 137th pixel will
+not receive color commands.
+
+To support a longer strip, a developer must increase `MAX_LEDS` in the sketch
+and upload it again. A larger maximum uses more memory and takes longer to
+send; verify the ESP32 resources, wiring and 5V power supply for the new strip.
 
 ## Pin Definitions in Code
 
 The pin configuration is at the top of [arduino.ino](arduino.ino):
 
 ```cpp
-#define NUM_LEDS 137
+#define MAX_LEDS 137
 #define DATA_PIN 16
 #define LDR_PIN 34
 ```
 
 | Code symbol | Value | Meaning |
 | --- | --- | --- |
-| `NUM_LEDS` | `137` | Number of LEDs on the strip |
+| `MAX_LEDS` | `137` | Maximum number of LEDs controlled; shorter strips need no configuration |
 | `DATA_PIN` | `16` | WS2812B data output pin |
 | `LDR_PIN` | `34` | ADC input for the LDR divider |
 | `ENABLE_LDR_CONTROL` | `true` | Initial state of the runtime switch (`false` = strip starts off) |

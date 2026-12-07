@@ -49,7 +49,8 @@
 // mqtt_config.h (see mqtt_config.example.h).
 // ============================================================================
 
-#define NUM_LEDS 137
+// Send enough pixel data for any compatible strip up to this length.
+#define MAX_LEDS 137
 #define DATA_PIN 16
 #define LDR_PIN 34
 // Default for the runtime LDR switch (see setLdrEnabled()).
@@ -88,7 +89,7 @@
 // ============================================================================
 
 // LED strip
-CRGB leds[NUM_LEDS];
+CRGB leds[MAX_LEDS];
 CRGB currentColor(255, 200, 100);
 uint8_t currentBrightness = DEFAULT_BRIGHTNESS;
 
@@ -330,7 +331,7 @@ const char FORM[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset="UTF
 <h2>WiFi setup</h2>
 <form method="POST" action="/save">
   <p><input name="ssid" placeholder="SSID" required></p>
-  <p><input name="pass" type="password" placeholder="Wi-Fi password"></p>
+  <p><input name="pass" type="password" placeholder="Wi-Fi password" required></p>
   <p><input name="devpass" type="password" placeholder="Access password (8-64 characters)" minlength="8" maxlength="64" required></p>
   <p>Use your existing access password if one is already set.</p>
   <p><label><input name="save" type="checkbox" value="yes" checked> Save this network for later use</label></p>
@@ -343,6 +344,10 @@ void handleRoot() { server.send_P(200, "text/html; charset=utf-8", FORM); }
 bool saveWifiCredentials(const String& ssid, const String& password);
 void beginStaConnection(const String& ssid, const String& password, wifi_mode_t mode);
 
+bool isValidWifiPassword(const String& password) {
+  return password.length() >= 8 && password.length() <= 63;
+}
+
 void handleSave() {
   String ssid = server.arg("ssid");
   String password = server.arg("pass");
@@ -352,9 +357,9 @@ void handleSave() {
     server.send(400, "text/plain", "Network name must be 1-32 bytes.");
     return;
   }
-  if (password.length() > 63 || (!password.isEmpty() && password.length() < 8)) {
-    Serial.println("Rejected Wi-Fi credentials: password must be empty or 8-63 bytes.");
-    server.send(400, "text/plain", "Wi-Fi password must be empty or 8-63 bytes.");
+  if (!isValidWifiPassword(password)) {
+    Serial.println("Rejected Wi-Fi credentials: password must be 8-63 bytes.");
+    server.send(400, "text/plain", "Wi-Fi password must be 8-63 bytes.");
     return;
   }
 
@@ -653,6 +658,11 @@ void connectWifiOrStartPortal() {
 
   bool connected = false;
   for (uint8_t i = 0; i < savedWifiNetworkCount && !connected; i++) {
+    if (!isValidWifiPassword(savedWifiNetworks[i].password)) {
+      Serial.printf("Skipping saved Wi-Fi network with invalid password length: %s\n",
+                    savedWifiNetworks[i].ssid.c_str());
+      continue;
+    }
     if (!isSsidVisible(savedWifiNetworks[i].ssid, networkCount)) {
       Serial.printf("Skipping saved Wi-Fi network %u of %u (not in range): %s\n",
                     i + 1, savedWifiNetworkCount,
@@ -699,7 +709,7 @@ void applyLedState() {
   }
 
   FastLED.setBrightness(currentBrightness);
-  fill_solid(leds, NUM_LEDS, currentColor);
+  fill_solid(leds, MAX_LEDS, currentColor);
   FastLED.show();
 }
 
@@ -1272,8 +1282,7 @@ void handleWifiAddMessage(const char* message) {
   String ssid = doc["ssid"] | "";
   String pass = doc["pass"] | "";
 
-  if (ssid.isEmpty() || ssid.length() > 32 || pass.length() > 63 ||
-      (!pass.isEmpty() && pass.length() < 8)) {
+  if (ssid.isEmpty() || ssid.length() > 32 || !isValidWifiPassword(pass)) {
     Serial.println("Rejected Wi-Fi credentials: invalid SSID or password length.");
     return;
   }
@@ -1395,6 +1404,11 @@ void handleWifiConnectMessage(const char* message) {
   }
   if (index < 0) {
     Serial.println("Rejected Wi-Fi switch: network is not saved.");
+    publishWifiSwitchResult(id, "rejected", WiFi.SSID());
+    return;
+  }
+  if (!isValidWifiPassword(savedWifiNetworks[index].password)) {
+    Serial.println("Rejected Wi-Fi switch: saved password must be 8-63 bytes.");
     publishWifiSwitchResult(id, "rejected", WiFi.SSID());
     return;
   }
@@ -1556,7 +1570,7 @@ void setup() {
   loadLdrThreshold();
   setupIna();
 
-  FastLED.addLeds<WS2812B, DATA_PIN, GRB>(leds, NUM_LEDS);
+  FastLED.addLeds<WS2812B, DATA_PIN, GRB>(leds, MAX_LEDS);
 
   setLedColor(20, 20, 20);
   delay(STARTUP_TEST_MS);
