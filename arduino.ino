@@ -1604,6 +1604,14 @@ void setup() {
   Serial.printf("Test 3.85 V -> %d %%\n", batteryPercent(3.85));   // TEST: expect 58
   Serial.printf("Test 3.30 V -> %d %%\n", batteryPercent(3.30));   // TEST: expect 0
   Serial.printf("Test 4.20 V -> %d %%\n", batteryPercent(4.20));   // TEST: expect 100
+
+  // TEMPORARY: measure PBKDF2 time
+  uint8_t testSalt[AUTH_SALT_LEN] = {0};
+  uint8_t testKey[AUTH_KEY_LEN];
+  uint32_t start = micros();
+  deriveAuthKey("testpassword", testSalt, testKey);
+  Serial.printf("PBKDF2 (%d iterations): %lu ms\n",
+                AUTH_KDF_ITERATIONS, (micros() - start) / 1000);
 }
 
 void loop() {
