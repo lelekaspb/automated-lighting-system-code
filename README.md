@@ -18,11 +18,11 @@ Current behavior:
 - Bright detected (LDR enabled): strip turns off. The chosen color and brightness are kept.
 - LDR disabled: the strip stays off regardless of ambient light (for example while you are away).
 - Startup: strip briefly displays a dim white test color for 1.5 seconds.
-- Brightness defaults to `DEFAULT_BRIGHTNESS` (`50`) and can be changed over MQTT.
+- Brightness defaults to `DEFAULT_BRIGHTNESS` (`50`). Color and brightness are saved when changed over MQTT and restored after the startup test.
 
 ## MQTT Topics
 
-The topics are defined in the `MQTT TOPICS` section of [arduino.ino](arduino.ino). Payloads are plain text and must be shorter than 32 characters.
+Command topics are defined in the `MQTT TOPICS` section of [arduino.ino](arduino.ino). Color, brightness and LDR commands use signed payloads.
 
 | Topic | Payload | Effect |
 | --- | --- | --- |
@@ -30,7 +30,14 @@ The topics are defined in the `MQTT TOPICS` section of [arduino.ino](arduino.ino
 | `esp32/led/brightness` | `0`-`255` (`255` = 100%) | Sets the strip brightness |
 | `esp32/ldr/enabled` | `1`/`0`, `true`/`false`, `on`/`off` | `1`: automatic lighting (on in the dark, off in the light). `0`: strip stays off |
 
-Invalid payloads are rejected and reported in the Serial Monitor. Settings are not persisted across reboots unless the message is published with the retain flag. The broker host, port, credentials, client ID and color topic are read from NVS (namespace `mqtt`) or from an optional `mqtt_config.h`; the broker's root certificate is in `mqtt_root_ca.h`.
+Invalid payloads are rejected and reported in the Serial Monitor. Color, brightness and the LDR threshold are saved in NVS on valid commands; save failures are reported in the Serial Monitor. LDR enabled state is not persisted. The broker host, port, credentials, client ID and color topic are read from NVS (namespace `mqtt`) or from an optional `mqtt_config.h`; the broker's root certificate is in `mqtt_root_ca.h`.
+
+The web app reads the current color, raw brightness and dark threshold using
+`esp32/state/request` and `esp32/state/response/<id>`. The response is signed
+with the device key and bound to a fresh challenge; it is a snapshot, not a
+live update or confirmation of subsequent commands. Broker ACLs must allow the
+ESP32 to subscribe to requests and publish responses, and the web app to do
+the reverse. Restrict response publishing to the intended device and use TLS.
 
 To add a topic, write a handler and add one row to `MQTT_TOPICS[]`; subscribing and dispatching are automatic.
 

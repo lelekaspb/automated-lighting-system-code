@@ -713,6 +713,43 @@ void setLedBrightness(uint8_t brightness) {
   applyLedState();
 }
 
+void loadLedSettings() {
+  currentColor = CRGB(255, 200, 100);
+  currentBrightness = DEFAULT_BRIGHTNESS;
+  Preferences preferences;
+  if (!preferences.begin("led", true)) {
+    Serial.println("No saved LED settings available; using defaults.");
+    return;
+  }
+  uint32_t color = preferences.getUInt("color", 0xffc864);
+  if (color <= 0xffffff) {
+    currentColor = CRGB((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
+  } else {
+    Serial.println("Invalid saved LED color; using default.");
+  }
+  currentBrightness = preferences.getUChar("brightness", DEFAULT_BRIGHTNESS);
+  preferences.end();
+}
+
+bool saveLedColor(uint8_t red, uint8_t green, uint8_t blue) {
+  uint32_t color = ((uint32_t)red << 16) | ((uint32_t)green << 8) | blue;
+  Preferences preferences;
+  if (!preferences.begin("led", false)) return false;
+  bool saved = (preferences.isKey("color") && preferences.getUInt("color") == color) ||
+               preferences.putUInt("color", color) == sizeof(color);
+  preferences.end();
+  return saved;
+}
+
+bool saveLedBrightness(uint8_t brightness) {
+  Preferences preferences;
+  if (!preferences.begin("led", false)) return false;
+  bool saved = (preferences.isKey("brightness") && preferences.getUChar("brightness") == brightness) ||
+               preferences.putUChar("brightness", brightness) == sizeof(brightness);
+  preferences.end();
+  return saved;
+}
+
 // ============================== end LED STRIP ===============================
 
 // ============================================================================
@@ -997,6 +1034,8 @@ void connectMqttIfNeeded() {
 //   esp32/auth/change      encrypted salt and key  Changes the access password (do NOT retain)
 //   esp32/auth/request     identifier|challenge    Requests a login challenge response
 //   esp32/auth/response/<id> salt|HMAC             Login response from the ESP32
+//   esp32/state/request    identifier|challenge    Requests current lighting settings
+//   esp32/state/response/<id> settings|HMAC        Signed lighting settings response
 //
 // Ordinary command topics are subscribed and dispatched through MQTT_TOPICS.
 // Authentication topics are handled separately; reports are published only.
@@ -1052,6 +1091,8 @@ void publishSavedWifiList() {
 const char *AUTH_REQUEST_TOPIC = "esp32/auth/request";
 const char *AUTH_RESPONSE_PREFIX = "esp32/auth/response/";
 const char *AUTH_CHANGE_TOPIC = "esp32/auth/change";
+const char *STATE_REQUEST_TOPIC = "esp32/state/request";
+const char *STATE_RESPONSE_PREFIX = "esp32/state/response/";
 
 void handleAuthChange(const char* message) {
   const size_t nonceLength = 12;
@@ -1096,17 +1137,22 @@ void handleAuthChange(const char* message) {
   mbedtls_platform_zeroize(credentials, sizeof(credentials));
 }
 
-void handleAuthRequest(const char* message) {
-  // The request is a random response identifier followed by a random challenge.
+bool validChallengeRequest(const char* message) {
   if (!authConfigured || strlen(message) != 97 || message[32] != '|') {
-    return;
+    return false;
   }
   for (size_t i = 0; i < 97; i++) {
     if (i != 32 && !((message[i] >= '0' && message[i] <= '9') ||
                      (message[i] >= 'a' && message[i] <= 'f'))) {
-      return;
+      return false;
     }
   }
+  return true;
+}
+
+void handleAuthRequest(const char* message) {
+  // The request is a random response identifier followed by a random challenge.
+  if (!validChallengeRequest(message)) return;
   String signedData = String("login|") + message;
   uint8_t mac[32];
   if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), authKey, AUTH_KEY_LEN,
@@ -1125,6 +1171,28 @@ void handleAuthRequest(const char* message) {
   }
 }
 
+void handleStateRequest(const char* message) {
+  if (!validChallengeRequest(message)) return;
+  char values[48];
+  snprintf(values, sizeof(values), "%u,%u,%u|%u|%u", (unsigned int)currentColor.r,
+           (unsigned int)currentColor.g, (unsigned int)currentColor.b,
+           (unsigned int)currentBrightness, (unsigned int)darkThreshold);
+  String signedData = String("state|") + message + "|" + values;
+  uint8_t mac[32];
+  if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), authKey, AUTH_KEY_LEN,
+                      (const unsigned char*)signedData.c_str(), signedData.length(), mac) != 0) {
+    Serial.println("Could not sign lighting state.");
+    return;
+  }
+  char macHex[65];
+  toHex(mac, sizeof(mac), macHex);
+  String topic = String(STATE_RESPONSE_PREFIX) + String(message).substring(0, 32);
+  String response = String(values) + "|" + macHex;
+  if (!mqttClient.publish(topic.c_str(), response.c_str())) {
+    Serial.println("Could not publish lighting state.");
+  }
+}
+
 void handleColorMessage(const char* message) {
   int red;
   int green;
@@ -1139,6 +1207,9 @@ void handleColorMessage(const char* message) {
   Serial.printf("MQTT color: %d,%d,%d\n", red, green, blue);
   // Stored even while the LDR keeps the strip off; applied when it turns on.
   setLedColor(red, green, blue);
+  if (!saveLedColor(red, green, blue)) {
+    Serial.println("Could not save LED color; it may be lost after restart.");
+  }
 }
 
 void handleBrightnessMessage(const char* message) {
@@ -1150,6 +1221,9 @@ void handleBrightnessMessage(const char* message) {
   }
   Serial.printf("MQTT brightness: %d\n", value);
   setLedBrightness((uint8_t)value);
+  if (!saveLedBrightness((uint8_t)value)) {
+    Serial.println("Could not save LED brightness; it may be lost after restart.");
+  }
 }
 
 void handleLdrEnableMessage(const char* message) {
@@ -1412,6 +1486,9 @@ void subscribeMqttTopics() {
   if (!mqttClient.subscribe(AUTH_CHANGE_TOPIC)) {
     Serial.println("Could not subscribe to password changes.");
   }
+  if (!mqttClient.subscribe(STATE_REQUEST_TOPIC)) {
+    Serial.println("Could not subscribe to lighting state requests.");
+  }
   for (size_t i = 0; i < MQTT_TOPIC_COUNT; i++) {
     const char* name = MQTT_TOPICS[i].name();
     mqttClient.subscribe(name);
@@ -1432,6 +1509,11 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 
   if (strcmp(topic, AUTH_REQUEST_TOPIC) == 0) {
     handleAuthRequest(message);
+    return;
+  }
+
+  if (strcmp(topic, STATE_REQUEST_TOPIC) == 0) {
+    handleStateRequest(message);
     return;
   }
 
@@ -1478,7 +1560,7 @@ void setup() {
 
   setLedColor(20, 20, 20);
   delay(STARTUP_TEST_MS);
-  currentColor = CRGB(255, 200, 100);
+  loadLedSettings();
   if (ldrEnabled) {
     int ldrValue = readAverageLdr();
       if (ldrValue > darkThreshold + THRESHOLD_GAP) {
