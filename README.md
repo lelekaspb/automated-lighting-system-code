@@ -18,7 +18,7 @@ Current behavior:
 - Bright detected (LDR enabled): strip turns off. The chosen color and brightness are kept.
 - LDR disabled: the strip stays off regardless of ambient light (for example while you are away).
 - Startup: strip briefly displays a dim white test color for 1.5 seconds.
-- Brightness defaults to `DEFAULT_BRIGHTNESS` (`50`). Color and brightness are saved when changed over MQTT and restored after the startup test.
+- Brightness defaults to `DEFAULT_BRIGHTNESS` (`20`). Color and brightness are saved when changed over MQTT and restored after the startup test.
 
 ## MQTT Topics
 
@@ -178,7 +178,7 @@ The pin configuration is at the top of [arduino.ino](arduino.ino):
 | `DATA_PIN` | `16` | WS2812B data output pin |
 | `LDR_PIN` | `34` | ADC input for the LDR divider |
 | `ENABLE_LDR_CONTROL` | `true` | Initial state of the runtime switch (`false` = strip starts off) |
-| `DEFAULT_BRIGHTNESS` | `50` | Initial strip brightness (0-255) |
+| `DEFAULT_BRIGHTNESS` | `20` | Initial strip brightness (0-255) |
 
 ## Tuning Parameters
 
